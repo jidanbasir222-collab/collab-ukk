@@ -12,25 +12,55 @@ app.use(express.json());
 
 // Routes
 
-// 1. Authentication
+// 1. Authentication — LOGIN (Admin & User)
 app.post("/api/login", (req, res) => {
   const { email, password } = req.body;
   if (!email || !password) {
     return res.status(400).json({ error: "Email dan password wajib diisi." });
   }
 
-  if (email === "admin@electricpulse.com" && password === "admin123") {
-    return res.json({
-      success: true,
-      message: "Login successful.",
-      user: { email, role: "Master Admin" }
-    });
-  } else {
+  const user = dataStore.getUserByEmail(email);
+  if (!user || user.password !== password) {
     return res.status(401).json({ error: "Email atau Password salah." });
   }
+
+  return res.json({
+    success: true,
+    message: "Login berhasil.",
+    user: { id: user.id, email: user.email, name: user.name, role: user.role }
+  });
 });
 
-// 2. Dashboard Statistics
+// 2. Authentication — REGISTER (User only)
+app.post("/api/register", (req, res) => {
+  const { name, email, password } = req.body;
+  if (!name || !email || !password) {
+    return res.status(400).json({ error: "Nama, email, dan password wajib diisi." });
+  }
+
+  const existingUser = dataStore.getUserByEmail(email);
+  if (existingUser) {
+    return res.status(409).json({ error: "Email sudah terdaftar. Silakan gunakan email lain." });
+  }
+
+  const newUser = {
+    id: `user_${Date.now()}`,
+    name,
+    email,
+    password,
+    role: "user",
+    createdAt: new Date().toISOString()
+  };
+
+  const saved = dataStore.addUser(newUser);
+  res.status(201).json({
+    success: true,
+    message: "Registrasi berhasil!",
+    user: { id: saved.id, email: saved.email, name: saved.name, role: saved.role }
+  });
+});
+
+// 3. Dashboard Statistics (Admin)
 app.get("/api/dashboard/stats", (req, res) => {
   const events = dataStore.getEvents();
   
@@ -39,19 +69,37 @@ app.get("/api/dashboard/stats", (req, res) => {
   const totalSoldTickets = events.reduce((sum, e) => sum + e.sold, 0);
   const totalRevenue = events.reduce((sum, e) => sum + (e.sold * e.ticketPrice), 0);
   const verifiedRevenueToday = dataStore.getVerifiedRevenueToday();
+  const pendingPayments = dataStore.getPayments().filter(p => p.status === "PENDING").length;
 
   res.json({
     totalEvents,
     activeEvents,
     totalSoldTickets,
     totalRevenue,
-    verifiedRevenueToday
+    verifiedRevenueToday,
+    pendingPayments
   });
 });
 
-// 3. Events REST API
+// 4. Events REST API (Admin - full CRUD)
 app.get("/api/events", (req, res) => {
   res.json(dataStore.getEvents());
+});
+
+// Public events for user-facing pages (only ACTIVE & SOLD OUT)
+app.get("/api/events/public", (req, res) => {
+  res.json(dataStore.getPublicEvents());
+});
+
+// Single event by ID
+app.get("/api/events/:id", (req, res) => {
+  const { id } = req.params;
+  const events = dataStore.getEvents();
+  const event = events.find(e => e.id === id);
+  if (!event) {
+    return res.status(404).json({ error: "Event tidak ditemukan." });
+  }
+  res.json(event);
 });
 
 app.post("/api/events", (req, res) => {
@@ -72,6 +120,7 @@ app.post("/api/events", (req, res) => {
     quota: Number(quota) || 5000,
     sold: 0,
     status: "ACTIVE",
+    description: description || "",
     poster: null,
     banner: null
   };
@@ -86,7 +135,7 @@ app.delete("/api/events/:id", (req, res) => {
   res.json({ success: true, message: "Event berhasil dihapus." });
 });
 
-// 4. Artists REST API
+// 5. Artists REST API
 app.get("/api/artists", (req, res) => {
   res.json(dataStore.getArtists());
 });
@@ -116,7 +165,7 @@ app.delete("/api/artists/:id", (req, res) => {
   res.json({ success: true, message: "Artis berhasil dihapus." });
 });
 
-// 5. Categories REST API
+// 6. Categories REST API
 app.get("/api/categories", (req, res) => {
   res.json(dataStore.getCategories());
 });
@@ -145,7 +194,60 @@ app.delete("/api/categories/:id", (req, res) => {
   res.json({ success: true, message: "Kategori berhasil dihapus." });
 });
 
-// 6. Payments Verification REST API
+// 7. Orders REST API (User purchases)
+// Create a new order (ticket purchase)
+app.post("/api/orders", (req, res) => {
+  const { userId, userName, eventId, quantity, paymentMethod, slipData } = req.body;
+  if (!userId || !eventId || !quantity || !paymentMethod) {
+    return res.status(400).json({ error: "Data order tidak lengkap." });
+  }
+
+  const events = dataStore.getEvents();
+  const event = events.find(e => e.id === eventId);
+  if (!event) {
+    return res.status(404).json({ error: "Event tidak ditemukan." });
+  }
+
+  if (event.status === "SOLD OUT" || event.status === "CLOSED") {
+    return res.status(400).json({ error: "Tiket event ini sudah habis atau event sudah ditutup." });
+  }
+
+  const availableTickets = event.quota - event.sold;
+  if (Number(quantity) > availableTickets) {
+    return res.status(400).json({ error: `Hanya tersedia ${availableTickets} tiket lagi.` });
+  }
+
+  const avatarInitials = (userName || "US").substring(0, 2).toUpperCase();
+  const totalBayar = event.ticketPrice * Number(quantity);
+
+  const newOrder = {
+    orderId: dataStore.generateOrderId(),
+    userId,
+    user: userName || "User",
+    avatar: avatarInitials,
+    event: event.name,
+    eventId: event.id,
+    quantity: Number(quantity),
+    totalBayar,
+    status: "PENDING",
+    paymentMethod,
+    transferSlip: !!slipData,
+    slipData: slipData || null,
+    createdAt: new Date().toISOString()
+  };
+
+  const saved = dataStore.addPayment(newOrder);
+  res.status(201).json({ success: true, order: saved });
+});
+
+// Get orders for a specific user
+app.get("/api/orders/user/:userId", (req, res) => {
+  const { userId } = req.params;
+  const orders = dataStore.getOrdersByUserId(userId);
+  res.json(orders);
+});
+
+// 8. Payments Verification REST API (Admin)
 app.get("/api/payments", (req, res) => {
   res.json(dataStore.getPayments());
 });
